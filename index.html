@@ -1,0 +1,220 @@
+<!doctype html>
+<html>
+<head>
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width,initial-scale=1,viewport-fit=cover">
+<title>Traitors</title>
+<script src="/socket.io/socket.io.js"></script>
+<style>
+:root{font-family:-apple-system,BlinkMacSystemFont,"SF Pro Display",sans-serif;color:#111827;background:#f3f4f6}
+*{box-sizing:border-box}body{margin:0}.app{max-width:1000px;margin:auto;padding:18px 14px 40px}
+h1,h2,h3{margin:0 0 10px}.muted{color:#6b7280}.card{background:#fff;border-radius:18px;padding:16px;margin:12px 0;box-shadow:0 3px 15px #0000000b}
+input,button{font:inherit}input{width:100%;padding:13px;border:1px solid #d1d5db;border-radius:12px;margin:6px 0 10px}
+button{border:0;border-radius:12px;padding:12px 15px;background:#111827;color:white;font-weight:700;cursor:pointer;margin:4px 0}
+button.secondary{background:#e5e7eb;color:#111827}button:disabled{opacity:.5}
+.grid{display:grid;grid-template-columns:1fr 1fr;gap:12px}.players{display:grid;grid-template-columns:repeat(3,1fr);gap:8px}
+.player{padding:10px;border-radius:12px;background:#f9fafb;border:1px solid #eee}.dead{opacity:.4;text-decoration:line-through}
+.chat{height:280px;overflow:auto;background:#f9fafb;border-radius:12px;padding:10px;margin:10px 0}
+.msg{margin:7px 0}.msg b{font-size:13px}.msg p{margin:2px 0;word-break:break-word}
+.phase{font-size:14px;font-weight:800;text-transform:uppercase;letter-spacing:.06em}
+.timer{font-size:25px;font-weight:800}.hidden{display:none!important}.danger{color:#b91c1c}.success{color:#047857}
+.voteGrid{display:grid;grid-template-columns:repeat(2,1fr);gap:8px}
+button.vote{background:#fff;color:#111827;border:1px solid #d1d5db;text-align:left}
+.notice{padding:10px;border-radius:12px;background:#f3f4f6;margin:8px 0}
+@media(max-width:600px){.players{grid-template-columns:repeat(2,1fr)}.grid{grid-template-columns:1fr}}
+</style>
+</head>
+<body>
+<div class="app">
+  <h1>🎭 Traitors</h1>
+  <div id="connection" class="muted">Connecting…</div>
+
+  <div id="lobby" class="card">
+    <h2>Join or Create</h2>
+    <input id="name" placeholder="Your name" maxlength="24">
+    <button onclick="createRoom()">Create Game</button>
+    <hr>
+    <input id="roomCode" placeholder="Game code">
+    <button onclick="joinRoom()">Join Game</button>
+    <div id="lobbyError" class="danger"></div>
+  </div>
+
+  <div id="game" class="hidden">
+    <div class="card">
+      <div class="phase" id="phase"></div>
+      <div id="round"></div>
+      <div class="timer" id="timer"></div>
+      <div id="role"></div>
+      <div id="result" class="notice"></div>
+    </div>
+
+    <div class="card">
+      <h3>Players</h3>
+      <div id="players" class="players"></div>
+      <div id="hostControls"></div>
+    </div>
+
+    <div id="traitorChatCard" class="card hidden">
+      <h3>🔒 Traitor Secret Chat</h3>
+      <div class="muted">Only living traitors can see this.</div>
+      <div id="traitorChat" class="chat"></div>
+      <input id="traitorInput" placeholder="Secret message">
+      <button onclick="sendTraitorMessage()">Send</button>
+      <div id="traitorCount" class="muted"></div>
+    </div>
+
+    <div id="publicChatCard" class="card hidden">
+      <h3>💬 Common Chat</h3>
+      <div class="muted">You have 3 messages this chat phase.</div>
+      <div id="publicChat" class="chat"></div>
+      <input id="chatInput" placeholder="Make your case">
+      <button onclick="sendMessage()">Send</button>
+      <div id="messageCount" class="muted"></div>
+    </div>
+
+    <div id="murderCard" class="card hidden">
+      <h3>🔪 Murder Vote</h3>
+      <div class="muted">Only traitors can see and use this.</div>
+      <div id="murderTargets" class="voteGrid"></div>
+    </div>
+
+    <div id="eliminationCard" class="card hidden">
+      <h3>🗳️ Elimination Vote</h3>
+      <div class="muted">Everyone votes for one living player.</div>
+      <div id="eliminationTargets" class="voteGrid"></div>
+    </div>
+  </div>
+</div>
+
+<script>
+const socket=io();
+let state=null;
+let myId=sessionStorage.getItem("playerId")||null;
+let myRole=null;
+let myAlive=true;
+let secretMessages=[];
+
+socket.on("connect",()=>document.getElementById("connection").textContent="Connected");
+socket.on("disconnect",()=>document.getElementById("connection").textContent="Disconnected");
+socket.on("created",d=>{
+  document.getElementById("roomCode").value=d.code;
+  sessionStorage.setItem("roomCode",d.code);
+});
+socket.on("identity",d=>{
+  myId=d.playerId;
+  myRole=d.role;
+  myAlive=d.alive;
+  sessionStorage.setItem("playerId",myId);
+  render();
+});
+socket.on("errorMessage",m=>document.getElementById("lobbyError").textContent=m);
+socket.on("state",s=>{state=s;render();});
+socket.on("traitorChatUpdate",m=>{secretMessages=m;renderSecretChat();});
+
+function createRoom(){
+  socket.emit("createRoom",{name:document.getElementById("name").value});
+}
+function joinRoom(){
+  socket.emit("joinRoom",{
+    code:document.getElementById("roomCode").value.trim().toUpperCase(),
+    name:document.getElementById("name").value
+  });
+}
+
+function me(){
+  if(!state || !myId) return null;
+  const p=state.players.find(p=>p.id===myId);
+  return p ? {...p, role:myRole, alive:myAlive} : null;
+}
+
+function render(){
+  if(!state)return;
+  document.getElementById("lobby").classList.toggle("hidden",state.phase!=="lobby");
+  document.getElementById("game").classList.toggle("hidden",state.phase==="lobby");
+
+  document.getElementById("phase").textContent=state.phase.replaceAll(/([A-Z])/g," $1");
+  document.getElementById("round").textContent=state.round?`Round ${state.round}`:"Lobby";
+
+  const m=me();
+  document.getElementById("role").innerHTML=m&&state.phase!=="lobby"
+    ? `<b>Your role:</b> ${m.role==="traitor"?"🔴 TRAITOR":"🔵 FAITHFUL"}`
+    :"";
+
+  document.getElementById("result").textContent=state.winner
+    ? `🏆 ${state.winner==="traitors"?"Traitors":"Faithfuls"} win!`
+    : (state.murderResult||state.eliminationResult||"");
+
+  document.getElementById("players").innerHTML=state.players.map(p=>
+    `<div class="player ${p.alive?"":"dead"}">${p.isBot?"🤖":"👤"} <b>${esc(p.name)}</b><br><span class="muted">${p.alive?"Alive":"Eliminated"}</span></div>`
+  ).join("");
+
+  const isHost=m&&m.id===state.hostId;
+  document.getElementById("hostControls").innerHTML=
+    isHost&&!state.started
+    ? `<button onclick="fillBots()">Fill with Bots</button><button onclick="startGame()">Start Game</button>`
+    :"";
+
+  const publicPhase=["publicChat1","publicChat2"].includes(state.phase);
+  document.getElementById("publicChatCard").classList.toggle("hidden",!publicPhase);
+  document.getElementById("traitorChatCard").classList.toggle("hidden",state.phase!=="traitorChat"||!m||m.role!=="traitor"||!m.alive);
+  document.getElementById("murderCard").classList.toggle("hidden",state.phase!=="murderVote"||!m||m.role!=="traitor"||!m.alive);
+  document.getElementById("eliminationCard").classList.toggle("hidden",state.phase!=="eliminationVote"||!m||!m.alive);
+
+  document.getElementById("publicChat").innerHTML=state.messages.map(msg=>
+    `<div class="msg"><b>${esc(msg.playerName)}</b><p>${esc(msg.text)}</p></div>`
+  ).join("");
+  document.getElementById("messageCount").textContent=m?`${m.messagesLeft} message${m.messagesLeft===1?"":"s"} remaining`:"";
+
+  renderSecretChat();
+
+  if(m&&m.role==="traitor"&&state.phase==="murderVote"){
+    const targets=state.players.filter(p=>p.alive&&p.role==="faithful");
+    document.getElementById("murderTargets").innerHTML=targets.map(p=>
+      `<button class="vote" onclick="murder('${p.id}')">🔪 ${esc(p.name)}</button>`
+    ).join("");
+  }
+
+  if(state.phase==="eliminationVote"&&m&&m.alive){
+    const targets=state.players.filter(p=>p.alive&&p.id!==m.id);
+    document.getElementById("eliminationTargets").innerHTML=targets.map(p=>
+      `<button class="vote" onclick="eliminate('${p.id}')">🗳️ ${esc(p.name)}</button>`
+    ).join("");
+  }
+
+  updateTimer();
+}
+
+function renderSecretChat(){
+  document.getElementById("traitorChat").innerHTML=secretMessages.map(msg=>
+    `<div class="msg"><b>${esc(msg.playerName)}</b><p>${esc(msg.text)}</p></div>`
+  ).join("");
+}
+
+function updateTimer(){
+  if(!state||!state.phaseEndsAt){document.getElementById("timer").textContent="";return}
+  const left=Math.max(0,Math.ceil((state.phaseEndsAt-Date.now())/1000));
+  document.getElementById("timer").textContent=`${left}s`;
+}
+setInterval(updateTimer,500);
+
+function sendMessage(){
+  const input=document.getElementById("chatInput");
+  socket.emit("chat",{text:input.value});
+  input.value="";
+}
+function sendTraitorMessage(){
+  const input=document.getElementById("traitorInput");
+  socket.emit("traitorChat",{text:input.value});
+  input.value="";
+}
+function murder(id){socket.emit("murderVote",{targetId:id});}
+function eliminate(id){socket.emit("eliminationVote",{targetId:id});}
+function fillBots(){socket.emit("fillBots");}
+function startGame(){socket.emit("startGame");}
+
+function esc(s){
+  return String(s).replace(/[&<>"']/g,c=>({"&":"&amp;","<":"&lt;",">":"&gt;",'"':"&quot;","'":"&#039;"}[c]));
+}
+</script>
+</body>
+</html>
